@@ -149,14 +149,21 @@ export function EventExplorer({
             placeholder="Search team, artist, venue, or city..."
             className="w-full rounded-2xl border border-zinc-800 bg-zinc-900/90 py-4 pl-5 pr-12 text-sm text-white placeholder-zinc-500 shadow-lg outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
           />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              className="absolute right-4 top-1/2 -translate-y-1/2 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
-            >
-              ✕
-            </button>
+          {loading ? (
+            <span
+              className="absolute right-4 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin rounded-full border-2 border-zinc-700 border-t-emerald-400"
+              aria-label="Searching"
+            />
+          ) : (
+            query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                className="absolute right-4 top-1/2 -translate-y-1/2 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            )
           )}
         </div>
 
@@ -289,7 +296,23 @@ export function EventExplorer({
           )}
         </div>
 
-        {events.length === 0 ? (
+        {loading && events.length === 0 ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {[1, 2, 3, 4, 5, 6].map((n) => (
+              <div
+                key={n}
+                className="flex items-center gap-3.5 rounded-2xl border border-zinc-800/80 bg-zinc-900/50 p-4 animate-pulse"
+              >
+                <div className="h-14 w-14 shrink-0 rounded-xl bg-zinc-800" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-4 w-3/4 rounded bg-zinc-800" />
+                  <div className="h-3 w-1/2 rounded bg-zinc-800/70" />
+                  <div className="h-4 w-1/3 rounded bg-zinc-800/60" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : events.length === 0 ? (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-10 text-center">
             <p className="text-sm font-semibold text-white">
               No matching events found

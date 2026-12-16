@@ -1,3 +1,4 @@
+import { logEvent } from "../logger";
 import { isAffiliateConfigured } from "./affiliate";
 import { getDemoRawEvents } from "./demo";
 import { BROKERS } from "./fees";
@@ -265,7 +266,8 @@ export async function searchAggregatedEvents(
 
 export async function getAggregatedEventById(
   id: string,
-  mode: "auto" | "live" | "demo" = "auto"
+  mode: "auto" | "live" | "demo" = "auto",
+  titleHint?: string
 ): Promise<{
   event: AggregatedEvent | null;
   sourceMode: "live" | "demo";
@@ -276,6 +278,10 @@ export async function getAggregatedEventById(
   // 1. Check 10-minute live capture cache first
   const cachedDetail = detailCaptureCache.get(id);
   if (cachedDetail && cachedDetail.expiresAt > Date.now()) {
+    logEvent("info", "event:detail", "Served from 10m capture cache", {
+      id,
+      title: cachedDetail.event.title,
+    });
     return {
       event: cachedDetail.event,
       sourceMode: cachedDetail.event.isDemoData ? "demo" : "live",
@@ -283,10 +289,24 @@ export async function getAggregatedEventById(
     };
   }
 
-  // 2. If Tickets.dev is configured and this is a live event ID, run on-demand multi-broker live capture
+  // 2. If explicitly Demo mode, resolve directly from demo events
+  if (mode === "demo") {
+    const demoEvents = mergeAndMatchEvents(getDemoRawEvents());
+    const demoMatch =
+      demoEvents.find((e) => e.id === id || e.slug === id) ?? null;
+    return {
+      event: demoMatch,
+      sourceMode: "demo",
+      providers,
+    };
+  }
+
+  // 3. If Tickets.dev is configured, run on-demand multi-broker live capture
   let captureNotice: string | undefined;
-  if (mode !== "demo" && isTicketsDevConfigured()) {
-    const captureResult = await captureTicketsDevEventById(id);
+  let catalogFallback: AggregatedEvent | undefined;
+  if (isTicketsDevConfigured()) {
+    const captureResult = await captureTicketsDevEventById(id, titleHint);
+    catalogFallback = captureResult.catalogFallback;
     if (captureResult.quotaExceeded) {
       captureNotice =
         "Tickets.dev live capture credits are exhausted (HTTP 402). Direct broker links are still live below — top up credits on tickets.dev to resume real-time seat prices & venue maps.";
@@ -313,7 +333,18 @@ export async function getAggregatedEventById(
     }
   }
 
-  // 3. Check warm catalog cache (Ticketmaster / SeatGeek / Demo)
+  // 4. If Tickets.dev catalog found the event (even if live captures failed/402), return it!
+  if (catalogFallback) {
+    return {
+      event: captureNotice
+        ? { ...catalogFallback, captureNotice }
+        : catalogFallback,
+      sourceMode: "live",
+      providers,
+    };
+  }
+
+  // 5. Check warm catalog cache (Ticketmaster / SeatGeek / Demo)
   for (const entry of eventCache.values()) {
     if (entry.expiresAt > Date.now()) {
       const found = entry.events.find((e) => e.id === id || e.slug === id);
@@ -327,13 +358,28 @@ export async function getAggregatedEventById(
     }
   }
 
-  const result = await searchAggregatedEvents({ mode });
-  const match =
-    result.events.find((e) => e.id === id || e.slug === id) ?? null;
+  // 6. Safety net: check Demo events so clicking a Demo Feed card never 404s even when live keys are set
+  const demoFallback = mergeAndMatchEvents(getDemoRawEvents()).find(
+    (e) => e.id === id || e.slug === id
+  );
+  if (demoFallback) {
+    logEvent("info", "event:detail", "Resolved event from demo fallback", { id });
+    return {
+      event: demoFallback,
+      sourceMode: "demo",
+      providers,
+    };
+  }
+
+  logEvent("warn", "event:detail", "Event not found (404)", {
+    id,
+    mode,
+    titleHint: titleHint ?? null,
+  });
 
   return {
-    event: match,
-    sourceMode: result.sourceMode,
-    providers: result.providers,
+    event: null,
+    sourceMode: hasAnyLiveProvider() ? "live" : "demo",
+    providers,
   };
 }

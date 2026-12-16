@@ -251,7 +251,7 @@ export function EventExplorer({
                 return (
                   <Link
                     key={hot.id}
-                    href={`/events/${hot.eventId}`}
+                    href={`/events/${hot.eventId}?title=${encodeURIComponent(hot.title)}`}
                     className="block"
                   >
                     {cardContent}
@@ -314,10 +314,14 @@ export function EventExplorer({
                   h.title.toLowerCase() === event.title.toLowerCase()
               );
 
+              const eventHref = `/events/${event.slug}?title=${encodeURIComponent(
+                event.title
+              )}${event.isDemoData ? "&mode=demo" : ""}`;
+
               return (
                 <Link
                   key={event.id}
-                  href={`/events/${event.slug}`}
+                  href={eventHref}
                   className="group relative flex items-center gap-3.5 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-4 transition hover:border-emerald-500/50 hover:bg-zinc-900"
                 >
                   <EventLogo

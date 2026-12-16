@@ -1,3 +1,4 @@
+import { logEvent } from "../logger";
 import { buildAffiliateUrl } from "./affiliate";
 import { BROKERS, calculateFeeBreakdown } from "./fees";
 import {
@@ -217,12 +218,19 @@ export async function searchTicketsDevCatalog(params: {
     });
 
     if (!res.ok) {
-      console.error(`Tickets.dev /v1/events error: ${res.status}`);
+      logEvent("error", "ticketsdev:search", "Catalog search failed", {
+        query,
+        status: res.status,
+      });
       return [];
     }
 
     const data = (await res.json()) as TicketsDevCatalogResponse;
     const rawEvents = data.events ?? [];
+    logEvent("info", "ticketsdev:search", "Catalog search completed", {
+      query,
+      rawCount: rawEvents.length,
+    });
 
     const results: AggregatedEvent[] = [];
 
@@ -323,15 +331,29 @@ export async function searchTicketsDevCatalog(params: {
  * across all its matched brokers using /v1/capture (only invoked on event detail view).
  */
 export async function captureTicketsDevEventById(
-  eventId: string
-): Promise<{ events: RawBrokerEvent[]; quotaExceeded: boolean }> {
+  eventId: string,
+  titleHint?: string
+): Promise<{
+  events: RawBrokerEvent[];
+  quotaExceeded: boolean;
+  catalogFallback?: AggregatedEvent;
+}> {
   const apiKey = process.env.TICKETS_DEV_API_KEY?.trim();
   if (!apiKey) return { events: [], quotaExceeded: false };
 
   let catalogEv = catalogRegistry.get(eventId);
   let quotaExceeded = false;
 
-  // If the server restarted or user navigated directly to /events/[id], look it up via /v1/events
+  // On serverless cold starts (e.g. Vercel), re-hydrate the catalog entry by titleHint or direct ID
+  if (!catalogEv && titleHint?.trim()) {
+    logEvent("info", "ticketsdev:lookup", "Re-hydrating catalog event via titleHint", {
+      eventId,
+      titleHint,
+    });
+    await searchTicketsDevCatalog({ keyword: titleHint.trim() });
+    catalogEv = catalogRegistry.get(eventId);
+  }
+
   if (!catalogEv) {
     try {
       const lookupRes = await fetch(
@@ -346,13 +368,84 @@ export async function captureTicketsDevEventById(
         if (catalogEv?.id) {
           catalogRegistry.set(catalogEv.id, catalogEv);
         }
+      } else {
+        logEvent("warn", "ticketsdev:lookup", "Direct /v1/events/:id lookup missed", {
+          eventId,
+          status: lookupRes.status,
+        });
       }
-    } catch {
-      // Ignore direct lookup error
+    } catch (err) {
+      logEvent("warn", "ticketsdev:lookup", "Direct /v1/events/:id lookup error", {
+        eventId,
+        error: String(err),
+      });
     }
   }
 
-  if (!catalogEv?.sources?.length) return { events: [], quotaExceeded: false };
+  if (!catalogEv?.sources?.length) {
+    return { events: [], quotaExceeded: false };
+  }
+
+  // Build a catalog-only fallback in case all live captures fail (402 / timeout)
+  const fallbackSources = new Map<BrokerId, TicketsDevCatalogSource>();
+  for (const s of catalogEv.sources) {
+    const b = SOURCE_TO_BROKER[s.marketplace.toLowerCase()];
+    if (b && s.url && !fallbackSources.has(b)) {
+      fallbackSources.set(b, s);
+    }
+  }
+  const fallbackCat = inferCategory(
+    catalogEv.name,
+    Array.from(fallbackSources.values()).map((s) => s.url)
+  );
+  const fallbackSummaries = Array.from(fallbackSources.entries()).map(
+    ([broker, src]) => {
+      const meta = BROKERS[broker];
+      return {
+        broker,
+        brokerName: meta.name,
+        lowestBasePrice: 0,
+        lowestAllInPrice: 0,
+        averageAllInPrice: 0,
+        listingCount: 0,
+        eventUrl: src.url,
+        affiliateUrl: buildAffiliateUrl(broker, src.url, `tdev_${catalogEv!.id}`),
+        isPrimaryMarket: meta.isPrimaryMarket,
+        typicalFeeRate: meta.typicalFeeRate,
+        isEstimatedFees: false,
+      };
+    }
+  );
+  const catalogFallback: AggregatedEvent | undefined =
+    fallbackSummaries.length > 0
+      ? {
+          id: catalogEv.id,
+          slug: catalogEv.id,
+          title: catalogEv.name,
+          performers:
+            catalogEv.performers
+              ?.map((p) => p.name)
+              .filter((n): n is string => Boolean(n)) ?? [catalogEv.name],
+          category: fallbackCat,
+          subcategory: fallbackCat === "sports" ? "Live Sports" : "Live Event",
+          dateTimeIso: catalogEv.eventDateUtc,
+          venueName: catalogEv.venue?.name ?? "Venue TBA",
+          city: catalogEv.venue?.city ?? "Unknown",
+          state: catalogEv.venue?.state ?? "",
+          imageUrl: CATEGORY_IMAGES[fallbackCat],
+          lowestAllInPrice: 0,
+          lowestBasePrice: 0,
+          highestBrokerLowestAllIn: 0,
+          maxSavings: 0,
+          cheapestBroker: fallbackSummaries[0].broker,
+          totalListings: 0,
+          brokerSummaries: fallbackSummaries,
+          listings: [],
+          sectionComparisons: [],
+          sectionGetIns: [],
+          isDemoData: false,
+        }
+      : undefined;
 
   const uniqueSources = new Map<BrokerId, TicketsDevCatalogSource>();
   for (const s of catalogEv.sources) {
@@ -380,9 +473,11 @@ export async function captureTicketsDevEventById(
             if (res.status === 402) {
               quotaExceeded = true;
             }
-            console.warn(
-              `Tickets.dev capture skipped for ${broker}: ${res.status}`
-            );
+            logEvent("warn", "ticketsdev:capture", `Capture skipped for ${broker}`, {
+              eventId,
+              broker,
+              status: res.status,
+            });
             return null;
           }
 
@@ -502,15 +597,29 @@ export async function captureTicketsDevEventById(
             isDemoData: false,
           };
         } catch (err) {
-          console.warn(`Tickets.dev capture error for ${broker}:`, err);
+          logEvent("warn", "ticketsdev:capture", `Capture error for ${broker}`, {
+            eventId,
+            broker,
+            error: String(err),
+          });
           return null;
         }
       }
     )
   );
 
-  return {
-    events: captures.filter((e): e is RawBrokerEvent => e !== null),
+  const succeeded = captures.filter((e): e is RawBrokerEvent => e !== null);
+  logEvent("info", "ticketsdev:capture", "Multi-broker capture finished", {
+    eventId,
+    title: catalogEv.name,
+    brokersSucceeded: succeeded.length,
+    brokersAttempted: uniqueSources.size,
     quotaExceeded,
+  });
+
+  return {
+    events: succeeded,
+    quotaExceeded,
+    catalogFallback,
   };
 }

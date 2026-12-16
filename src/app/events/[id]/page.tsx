@@ -8,12 +8,17 @@ export const dynamic = "force-dynamic";
 
 export default async function EventDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ title?: string; mode?: string }>;
 }) {
-  const { id } = await params;
+  const [{ id }, sp] = await Promise.all([params, searchParams]);
+  const mode =
+    sp.mode === "demo" || sp.mode === "live" ? sp.mode : "auto";
+
   const [{ event, sourceMode, providers }, siteConfig] = await Promise.all([
-    getAggregatedEventById(id),
+    getAggregatedEventById(id, mode, sp.title),
     Promise.resolve(readSiteConfig()),
   ]);
 

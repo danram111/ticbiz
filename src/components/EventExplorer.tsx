@@ -8,6 +8,7 @@ import {
   EventCategory,
   ProviderStatus,
 } from "@/lib/brokers/types";
+import { MAJOR_CITY_HUBS } from "@/lib/location";
 import { HotEventItem, SiteConfig } from "@/lib/siteConfig";
 import { BrokerBadge } from "./BrokerBadge";
 import { EventLogo } from "./EventLogo";
@@ -19,6 +20,7 @@ interface EventExplorerProps {
   initialSourceMode: "live" | "demo";
   providers: ProviderStatus[];
   initialSiteConfig: SiteConfig;
+  initialUserCity: string;
 }
 
 const CATEGORIES: { value: EventCategory | "all"; label: string }[] = [
@@ -42,6 +44,7 @@ export function EventExplorer({
   initialEvents,
   initialSourceMode,
   initialSiteConfig,
+  initialUserCity,
 }: EventExplorerProps) {
   const [events, setEvents] = useState<AggregatedEvent[]>(initialEvents);
   const [sourceMode, setSourceMode] = useState<"live" | "demo">(
@@ -51,9 +54,30 @@ export function EventExplorer({
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(initialSiteConfig);
   const [manageOpen, setManageOpen] = useState(false);
 
+  const [userCity, setUserCity] = useState<string>(initialUserCity);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<EventCategory | "all">("all");
   const [loading, setLoading] = useState(false);
+
+  // Auto-detect user's city once on mount (respects saved preference in localStorage)
+  useEffect(() => {
+    const saved =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem("ticbiz_city")
+        : null;
+    if (saved) {
+      setUserCity(saved);
+      return;
+    }
+    fetch("/api/location")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { city?: string } | null) => {
+        if (data?.city) {
+          setUserCity(data.city);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,6 +87,7 @@ export function EventExplorer({
         const params = new URLSearchParams();
         if (query.trim()) params.set("q", query.trim());
         if (category !== "all") params.set("category", category);
+        if (userCity && userCity !== "all") params.set("city", userCity);
         params.set("sort", "soonest");
         params.set("mode", feedMode);
 
@@ -89,7 +114,14 @@ export function EventExplorer({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, category, feedMode]);
+  }, [query, category, feedMode, userCity]);
+
+  function handleCityChange(nextCity: string) {
+    setUserCity(nextCity);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("ticbiz_city", nextCity);
+    }
+  }
 
   async function togglePinHotEvent(ev: AggregatedEvent, e: React.MouseEvent) {
     e.preventDefault();
@@ -189,6 +221,26 @@ export function EventExplorer({
 
           <span className="mx-1 h-4 w-px bg-zinc-800 hidden sm:inline-block" />
 
+          <select
+            value={userCity}
+            onChange={(e) => handleCityChange(e.target.value)}
+            aria-label="Your location"
+            className="rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-emerald-300 outline-none hover:border-zinc-700 cursor-pointer"
+          >
+            {!MAJOR_CITY_HUBS.some(
+              (h) => h.city.toLowerCase() === userCity.toLowerCase()
+            ) &&
+              userCity !== "all" && (
+                <option value={userCity}>📍 Near {userCity}</option>
+              )}
+            {MAJOR_CITY_HUBS.map((hub) => (
+              <option key={hub.city} value={hub.city}>
+                📍 Near {hub.city}
+              </option>
+            ))}
+            <option value="all">🌎 Top US Events</option>
+          </select>
+
           <button
             type="button"
             onClick={() =>
@@ -287,6 +339,8 @@ export function EventExplorer({
           <h2 className="text-base font-bold text-white">
             {query.trim()
               ? `Results for "${query.trim()}" (${events.length})`
+              : userCity && userCity !== "all"
+              ? `Recommended Near ${userCity}`
               : "Upcoming Events"}
           </h2>
           {loading && (

@@ -1,3 +1,4 @@
+import { getVenueQueriesForCity } from "../location";
 import { logEvent } from "../logger";
 import { buildAffiliateUrl } from "./affiliate";
 import { BROKERS, calculateFeeBreakdown } from "./fees";
@@ -180,7 +181,9 @@ export function isTicketsDevConfigured(): boolean {
 
 /**
  * Searches Tickets.dev /v1/events catalog (FREE — 0 capture credits used).
- * Filters out parking passes and maps all matched broker sources into AggregatedEvent cards.
+ * When no keyword is provided, recommends real flagship sports & concerts
+ * near the user's detected or selected city, filtering out non-ticket add-ons
+ * and deduplicating identical events.
  */
 export async function searchTicketsDevCatalog(params: {
   keyword?: string;
@@ -190,55 +193,50 @@ export async function searchTicketsDevCatalog(params: {
   const apiKey = process.env.TICKETS_DEV_API_KEY?.trim();
   if (!apiKey) return [];
 
-  const defaultQuery =
-    params.category === "sports"
-      ? "nba"
-      : params.category === "comedy"
-      ? "comedy"
-      : params.category === "theater"
-      ? "broadway"
-      : params.category === "concerts"
-      ? "concert"
-      : "lakers";
+  const hasKeyword = Boolean(params.keyword?.trim());
+  const queries: string[] = hasKeyword
+    ? [params.keyword!.trim()]
+    : getVenueQueriesForCity(params.city);
 
-  const query =
-    [params.keyword, params.city !== "all" ? params.city : undefined]
-      .filter(Boolean)
-      .join(" ")
-      .trim() || defaultQuery;
-
-  const url = new URL("https://api.tickets.dev/v1/events");
-  url.searchParams.set("query", query);
-  url.searchParams.set("pageSize", "24");
+  const ADDON_PATTERN =
+    /\b(parking|arena tour|stadium tour|ballpark tour|center tours?|tour experience|shared reality|cosm\b|watch party|bar crawl|vip package|vip upgrade|hospitality|tailgate|fast lane|lounge pass|club access|merch package|meet\s*&?\s*greet)\b/i;
 
   try {
-    const res = await fetch(url.toString(), {
-      headers: { "x-api-key": apiKey },
-      signal: AbortSignal.timeout(8000),
-    });
+    const rawBatches = await Promise.all(
+      queries.map(async (q) => {
+        const url = new URL("https://api.tickets.dev/v1/events");
+        url.searchParams.set("query", q);
+        url.searchParams.set("pageSize", "24");
 
-    if (!res.ok) {
-      logEvent("error", "ticketsdev:search", "Catalog search failed", {
-        query,
-        status: res.status,
-      });
-      return [];
-    }
+        const res = await fetch(url.toString(), {
+          headers: { "x-api-key": apiKey },
+          signal: AbortSignal.timeout(8000),
+        });
 
-    const data = (await res.json()) as TicketsDevCatalogResponse;
-    const rawEvents = data.events ?? [];
+        if (!res.ok) {
+          logEvent("error", "ticketsdev:search", "Catalog search failed", {
+            query: q,
+            status: res.status,
+          });
+          return [];
+        }
+
+        const data = (await res.json()) as TicketsDevCatalogResponse;
+        return data.events ?? [];
+      })
+    );
+
+    const rawEvents = rawBatches.flat();
     logEvent("info", "ticketsdev:search", "Catalog search completed", {
-      query,
+      queries,
+      city: params.city ?? "default",
       rawCount: rawEvents.length,
     });
 
-    const results: AggregatedEvent[] = [];
-
-    const ADDON_PATTERN =
-      /\b(parking|arena tour|stadium tour|ballpark tour|center tours?|vip package|vip upgrade|hospitality|tailgate|fast lane|lounge pass|club access|merch package|meet\s*&?\s*greet)\b/i;
+    // Deduplicate by normalized title + calendar date, keeping the entry with most brokers
+    const deduped = new Map<string, AggregatedEvent>();
 
     for (const ev of rawEvents) {
-      // Skip parking passes, arena tours, and non-ticket add-ons
       if (
         ADDON_PATTERN.test(ev.name) ||
         /\bparking\b/i.test(ev.venue?.name ?? "")
@@ -247,12 +245,13 @@ export async function searchTicketsDevCatalog(params: {
       }
 
       const supportedSources = (ev.sources ?? []).filter(
-        (s) => Boolean(SOURCE_TO_BROKER[s.marketplace.toLowerCase()]) && Boolean(s.url)
+        (s) =>
+          Boolean(SOURCE_TO_BROKER[s.marketplace.toLowerCase()]) &&
+          Boolean(s.url)
       );
 
       if (supportedSources.length === 0) continue;
 
-      // Deduplicate sources by broker id
       const uniqueSources = new Map<BrokerId, TicketsDevCatalogSource>();
       for (const s of supportedSources) {
         const b = SOURCE_TO_BROKER[s.marketplace.toLowerCase()];
@@ -287,7 +286,7 @@ export async function searchTicketsDevCatalog(params: {
         }
       );
 
-      results.push({
+      const aggregated: AggregatedEvent = {
         id: ev.id,
         slug: ev.id,
         title: ev.name,
@@ -313,13 +312,29 @@ export async function searchTicketsDevCatalog(params: {
         sectionComparisons: [],
         sectionGetIns: [],
         isDemoData: false,
-      });
+      };
+
+      const dedupeKey = `${ev.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "")}-${ev.eventDateUtc.slice(0, 10)}`;
+      const existing = deduped.get(dedupeKey);
+      if (
+        !existing ||
+        aggregated.brokerSummaries.length > existing.brokerSummaries.length
+      ) {
+        deduped.set(dedupeKey, aggregated);
+      }
     }
 
-    // Prioritize real multi-broker events over single-broker listings
-    return results.sort(
-      (a, b) => b.brokerSummaries.length - a.brokerSummaries.length
-    );
+    // Prioritize real multi-broker events (2+ brokers) sorted by soonest date
+    return Array.from(deduped.values()).sort((a, b) => {
+      const aMulti = a.brokerSummaries.length >= 2 ? 1 : 0;
+      const bMulti = b.brokerSummaries.length >= 2 ? 1 : 0;
+      if (aMulti !== bMulti) return bMulti - aMulti;
+      return (
+        new Date(a.dateTimeIso).getTime() - new Date(b.dateTimeIso).getTime()
+      );
+    });
   } catch (err) {
     console.error("Tickets.dev catalog search failed:", err);
     return [];

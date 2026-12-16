@@ -139,10 +139,18 @@ function filterAndSortEvents(
   }
 
   if (params.city && params.city !== "all") {
-    const cityLower = params.city.trim().toLowerCase();
-    filtered = filtered.filter(
-      (ev) => ev.city.toLowerCase() === cityLower
-    );
+    // Only apply strict city matching in Demo mode; live Tickets.dev queries already
+    // target metro-area flagship venues (e.g. Brooklyn for New York, Inglewood for LA).
+    const isDemoOnly = filtered.every((ev) => ev.isDemoData);
+    if (isDemoOnly) {
+      const cityLower = params.city.trim().toLowerCase();
+      const cityFiltered = filtered.filter(
+        (ev) => ev.city.toLowerCase() === cityLower
+      );
+      if (cityFiltered.length > 0) {
+        filtered = cityFiltered;
+      }
+    }
   }
 
   if (params.broker && params.broker !== "all") {

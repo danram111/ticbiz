@@ -1,0 +1,54 @@
+{
+  "hotEvents": [
+    {
+      "id": "hot-lakers-vs-celtics",
+      "title": "Los Angeles Lakers vs. Boston Celtics",
+      "subtitle": "NBA Rivalry Matchup",
+      "venueName": "Crypto.com Arena",
+      "city": "Los Angeles",
+      "state": "CA",
+      "dateTimeIso": "2026-12-22T00:46:19.299Z",
+      "category": "sports",
+      "badge": "HOT",
+      "searchQuery": "Lakers"
+    },
+    {
+      "id": "hot-the-weeknd",
+      "title": "The Weeknd: After Hours Til Dawn Tour",
+      "subtitle": "World Stadium Tour",
+      "venueName": "Madison Square Garden",
+      "city": "New York",
+      "state": "NY",
+      "dateTimeIso": "2026-12-27T00:46:19.301Z",
+      "category": "concerts",
+      "badge": "TRENDING",
+      "searchQuery": "The Weeknd"
+    },
+    {
+      "id": "hot-knicks-heat",
+      "title": "New York Knicks vs. Miami Heat",
+      "subtitle": "Eastern Conference Clash",
+      "venueName": "Madison Square Garden",
+      "city": "New York",
+      "state": "NY",
+      "dateTimeIso": "2026-12-20T00:46:19.301Z",
+      "category": "sports",
+      "badge": "SELLING FAST",
+      "searchQuery": "Knicks"
+    },
+    {
+      "id": "hot-chiefs-bills",
+      "title": "Kansas City Chiefs vs. Buffalo Bills",
+      "subtitle": "Prime Time NFL",
+      "venueName": "Arrowhead Stadium",
+      "city": "Kansas City",
+      "state": "MO",
+      "dateTimeIso": "2026-12-25T00:46:19.301Z",
+      "category": "sports",
+      "badge": "HOT",
+      "searchQuery": "Chiefs"
+    }
+  ],
+  "eventLogos": {},
+  "updatedAt": "2026-12-16T00:46:19.301Z"
+}

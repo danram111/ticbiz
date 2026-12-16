@@ -1,0 +1,516 @@
+import { buildAffiliateUrl } from "./affiliate";
+import { BROKERS, calculateFeeBreakdown } from "./fees";
+import {
+  AggregatedEvent,
+  BrokerId,
+  BrokerListing,
+  EventCategory,
+  RawBrokerEvent,
+  SeatTier,
+} from "./types";
+
+interface TicketsDevCatalogSource {
+  marketplace: string;
+  eventId: string;
+  url: string;
+}
+
+interface TicketsDevCatalogEvent {
+  id: string;
+  name: string;
+  eventDateUtc: string;
+  eventDateLocal?: string;
+  venue?: {
+    name?: string;
+    city?: string;
+    state?: string;
+    country?: string;
+  };
+  performers?: {
+    name?: string;
+    master?: boolean;
+  }[];
+  sources?: TicketsDevCatalogSource[];
+}
+
+interface TicketsDevCatalogResponse {
+  events?: TicketsDevCatalogEvent[];
+  total?: number;
+}
+
+interface TicketsDevCaptureListing {
+  listingId?: string;
+  inventoryType?: string;
+  section?: string;
+  row?: string;
+  seats?: string;
+  quantity?: number;
+  sellableQuantities?: string;
+  ticketPrice?: number;
+  fee?: number;
+  totalPrice?: number;
+  listingNotes?: string;
+  dealScore?: string | number;
+}
+
+interface TicketsDevCaptureResponse {
+  source?: string;
+  sourceUrl?: string;
+  eventId?: string;
+  eventName?: string;
+  venueName?: string;
+  venueCity?: string;
+  venueState?: string;
+  eventDateUtc?: string;
+  currency?: string;
+  sectionLevelUrl?: string;
+  seatLevelUrl?: string;
+  venueLayout?: {
+    level?: string;
+  };
+  listings?: TicketsDevCaptureListing[];
+}
+
+const SOURCE_TO_BROKER: Record<string, BrokerId> = {
+  ticketmaster: "ticketmaster",
+  seatgeek: "seatgeek",
+  stubhub: "stubhub",
+  vividseats: "vividseats",
+  tickpick: "tickpick",
+};
+
+const CATEGORY_IMAGES: Record<EventCategory, string> = {
+  concerts:
+    "https://images.unsplash.com/photo-1540039155733-5bb30b53aa14?auto=format&fit=crop&w=1200&q=80",
+  sports:
+    "https://images.unsplash.com/photo-1504450758481-7338eba7524a?auto=format&fit=crop&w=1200&q=80",
+  comedy:
+    "https://images.unsplash.com/photo-1585699324551-f6c309eedeca?auto=format&fit=crop&w=1200&q=80",
+  theater:
+    "https://images.unsplash.com/photo-1503095396549-807759245b35?auto=format&fit=crop&w=1200&q=80",
+};
+
+// Shared across Next.js App Router route & RSC bundles via globalThis
+const globalStore = globalThis as unknown as {
+  __ticbizCatalogRegistry?: Map<string, TicketsDevCatalogEvent>;
+};
+const catalogRegistry =
+  globalStore.__ticbizCatalogRegistry ??
+  (globalStore.__ticbizCatalogRegistry = new Map<string, TicketsDevCatalogEvent>());
+
+function inferTier(section: string): SeatTier {
+  const s = section.toLowerCase();
+  if (
+    s.includes("flr") ||
+    s.includes("floor") ||
+    s.includes("pit") ||
+    s.includes("ga") ||
+    s.includes("orch") ||
+    s.includes("court")
+  ) {
+    return "floor";
+  }
+  if (
+    s.includes("club") ||
+    s.includes("suite") ||
+    s.includes("mezz") ||
+    /^2\d\d/.test(s)
+  ) {
+    return "club";
+  }
+  if (
+    s.includes("lower") ||
+    s.includes("loge") ||
+    /^1\d\d/.test(s)
+  ) {
+    return "lower";
+  }
+  return "upper";
+}
+
+function normalizeSection(section: string): string {
+  return section
+    .toUpperCase()
+    .replace(/\bSECTION\b|\bSEC\.?\b/g, "")
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function inferCategory(name: string, urls: string[]): EventCategory {
+  const combined = `${name} ${urls.join(" ")}`.toLowerCase();
+  if (
+    combined.includes("nba") ||
+    combined.includes("nfl") ||
+    combined.includes("nhl") ||
+    combined.includes("mlb") ||
+    combined.includes("ncaa") ||
+    combined.includes("sports-tickets") ||
+    combined.includes(" vs ") ||
+    combined.includes(" vs. ") ||
+    combined.includes(" at ")
+  ) {
+    return "sports";
+  }
+  if (combined.includes("comedy") || combined.includes("stand-up")) {
+    return "comedy";
+  }
+  if (
+    combined.includes("broadway") ||
+    combined.includes("theatre") ||
+    combined.includes("theater") ||
+    combined.includes("musical")
+  ) {
+    return "theater";
+  }
+  return "concerts";
+}
+
+function parseDealScore(raw?: string | number): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const num = Number(raw);
+  if (Number.isNaN(num)) return undefined;
+  // Normalize 0-100 scale down to 1-10 if needed
+  return num > 10 ? Math.round((num / 10) * 10) / 10 : Math.round(num * 10) / 10;
+}
+
+export function isTicketsDevConfigured(): boolean {
+  return Boolean(process.env.TICKETS_DEV_API_KEY?.trim());
+}
+
+/**
+ * Searches Tickets.dev /v1/events catalog (FREE — 0 capture credits used).
+ * Filters out parking passes and maps all matched broker sources into AggregatedEvent cards.
+ */
+export async function searchTicketsDevCatalog(params: {
+  keyword?: string;
+  city?: string;
+  category?: EventCategory | "all";
+}): Promise<AggregatedEvent[]> {
+  const apiKey = process.env.TICKETS_DEV_API_KEY?.trim();
+  if (!apiKey) return [];
+
+  const defaultQuery =
+    params.category === "sports"
+      ? "nba"
+      : params.category === "comedy"
+      ? "comedy"
+      : params.category === "theater"
+      ? "broadway"
+      : params.category === "concerts"
+      ? "concert"
+      : "lakers";
+
+  const query =
+    [params.keyword, params.city !== "all" ? params.city : undefined]
+      .filter(Boolean)
+      .join(" ")
+      .trim() || defaultQuery;
+
+  const url = new URL("https://api.tickets.dev/v1/events");
+  url.searchParams.set("query", query);
+  url.searchParams.set("pageSize", "24");
+
+  try {
+    const res = await fetch(url.toString(), {
+      headers: { "x-api-key": apiKey },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      console.error(`Tickets.dev /v1/events error: ${res.status}`);
+      return [];
+    }
+
+    const data = (await res.json()) as TicketsDevCatalogResponse;
+    const rawEvents = data.events ?? [];
+
+    const results: AggregatedEvent[] = [];
+
+    const ADDON_PATTERN =
+      /\b(parking|arena tour|stadium tour|ballpark tour|center tours?|vip package|vip upgrade|hospitality|tailgate|fast lane|lounge pass|club access|merch package|meet\s*&?\s*greet)\b/i;
+
+    for (const ev of rawEvents) {
+      // Skip parking passes, arena tours, and non-ticket add-ons
+      if (
+        ADDON_PATTERN.test(ev.name) ||
+        /\bparking\b/i.test(ev.venue?.name ?? "")
+      ) {
+        continue;
+      }
+
+      const supportedSources = (ev.sources ?? []).filter(
+        (s) => Boolean(SOURCE_TO_BROKER[s.marketplace.toLowerCase()]) && Boolean(s.url)
+      );
+
+      if (supportedSources.length === 0) continue;
+
+      // Deduplicate sources by broker id
+      const uniqueSources = new Map<BrokerId, TicketsDevCatalogSource>();
+      for (const s of supportedSources) {
+        const b = SOURCE_TO_BROKER[s.marketplace.toLowerCase()];
+        if (b && !uniqueSources.has(b)) {
+          uniqueSources.set(b, s);
+        }
+      }
+
+      catalogRegistry.set(ev.id, ev);
+
+      const cat = inferCategory(
+        ev.name,
+        Array.from(uniqueSources.values()).map((s) => s.url)
+      );
+
+      const brokerSummaries = Array.from(uniqueSources.entries()).map(
+        ([broker, src]) => {
+          const meta = BROKERS[broker];
+          return {
+            broker,
+            brokerName: meta.name,
+            lowestBasePrice: 0,
+            lowestAllInPrice: 0,
+            averageAllInPrice: 0,
+            listingCount: 0,
+            eventUrl: src.url,
+            affiliateUrl: buildAffiliateUrl(broker, src.url, `tdev_${ev.id}`),
+            isPrimaryMarket: meta.isPrimaryMarket,
+            typicalFeeRate: meta.typicalFeeRate,
+            isEstimatedFees: false,
+          };
+        }
+      );
+
+      results.push({
+        id: ev.id,
+        slug: ev.id,
+        title: ev.name,
+        performers:
+          ev.performers
+            ?.map((p) => p.name)
+            .filter((n): n is string => Boolean(n)) ?? [ev.name],
+        category: cat,
+        subcategory: cat === "sports" ? "Live Sports" : "Live Event",
+        dateTimeIso: ev.eventDateUtc,
+        venueName: ev.venue?.name ?? "Venue TBA",
+        city: ev.venue?.city ?? "Unknown",
+        state: ev.venue?.state ?? "",
+        imageUrl: CATEGORY_IMAGES[cat],
+        lowestAllInPrice: 0,
+        lowestBasePrice: 0,
+        highestBrokerLowestAllIn: 0,
+        maxSavings: 0,
+        cheapestBroker: brokerSummaries[0].broker,
+        totalListings: 0,
+        brokerSummaries,
+        listings: [],
+        sectionComparisons: [],
+        sectionGetIns: [],
+        isDemoData: false,
+      });
+    }
+
+    // Prioritize real multi-broker events over single-broker listings
+    return results.sort(
+      (a, b) => b.brokerSummaries.length - a.brokerSummaries.length
+    );
+  } catch (err) {
+    console.error("Tickets.dev catalog search failed:", err);
+    return [];
+  }
+}
+
+/**
+ * Fetches live seat-level inventory & exact fees for a specific catalog event
+ * across all its matched brokers using /v1/capture (only invoked on event detail view).
+ */
+export async function captureTicketsDevEventById(
+  eventId: string
+): Promise<{ events: RawBrokerEvent[]; quotaExceeded: boolean }> {
+  const apiKey = process.env.TICKETS_DEV_API_KEY?.trim();
+  if (!apiKey) return { events: [], quotaExceeded: false };
+
+  let catalogEv = catalogRegistry.get(eventId);
+  let quotaExceeded = false;
+
+  // If the server restarted or user navigated directly to /events/[id], look it up via /v1/events
+  if (!catalogEv) {
+    try {
+      const lookupRes = await fetch(
+        `https://api.tickets.dev/v1/events/${encodeURIComponent(eventId)}`,
+        {
+          headers: { "x-api-key": apiKey },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (lookupRes.ok) {
+        catalogEv = (await lookupRes.json()) as TicketsDevCatalogEvent;
+        if (catalogEv?.id) {
+          catalogRegistry.set(catalogEv.id, catalogEv);
+        }
+      }
+    } catch {
+      // Ignore direct lookup error
+    }
+  }
+
+  if (!catalogEv?.sources?.length) return { events: [], quotaExceeded: false };
+
+  const uniqueSources = new Map<BrokerId, TicketsDevCatalogSource>();
+  for (const s of catalogEv.sources) {
+    const b = SOURCE_TO_BROKER[s.marketplace.toLowerCase()];
+    if (b && s.url && !uniqueSources.has(b)) {
+      uniqueSources.set(b, s);
+    }
+  }
+
+  // Capture all matched brokers in parallel (up to 5: TM, SG, SH, VS, TP)
+  const captures = await Promise.all(
+    Array.from(uniqueSources.entries()).map(
+      async ([broker, src]): Promise<RawBrokerEvent | null> => {
+        try {
+          const capUrl = new URL("https://api.tickets.dev/v1/capture");
+          capUrl.searchParams.set("url", src.url);
+          capUrl.searchParams.set("includeVenueMaps", "true");
+
+          const res = await fetch(capUrl.toString(), {
+            headers: { "x-api-key": apiKey },
+            signal: AbortSignal.timeout(28000),
+          });
+
+          if (!res.ok) {
+            if (res.status === 402) {
+              quotaExceeded = true;
+            }
+            console.warn(
+              `Tickets.dev capture skipped for ${broker}: ${res.status}`
+            );
+            return null;
+          }
+
+          const data = (await res.json()) as TicketsDevCaptureResponse;
+          const rawListings = (data.listings ?? []).filter(
+            (l) => (l.totalPrice ?? l.ticketPrice ?? 0) > 0
+          );
+
+          if (rawListings.length === 0) return null;
+
+          // Keep the cheapest listing per section + top overall listings (up to 120 per broker)
+          // so every section has an accurate get-in price without bloating payloads.
+          const sortedAll = [...rawListings].sort(
+            (a, b) =>
+              (a.totalPrice ?? a.ticketPrice ?? 999999) -
+              (b.totalPrice ?? b.ticketPrice ?? 999999)
+          );
+          const cheapestPerSection = new Map<string, TicketsDevCaptureListing>();
+          for (const item of sortedAll) {
+            const secKey = normalizeSection(item.section?.trim() || "General");
+            if (!cheapestPerSection.has(secKey)) {
+              cheapestPerSection.set(secKey, item);
+            }
+          }
+          const pickedSet = new Set<TicketsDevCaptureListing>(
+            cheapestPerSection.values()
+          );
+          for (const item of sortedAll) {
+            if (pickedSet.size >= 120) break;
+            pickedSet.add(item);
+          }
+          const sortedRaw = Array.from(pickedSet).sort(
+            (a, b) =>
+              (a.totalPrice ?? a.ticketPrice ?? 999999) -
+              (b.totalPrice ?? b.ticketPrice ?? 999999)
+          );
+
+          const listings: BrokerListing[] = sortedRaw.map((item, idx) => {
+            const section = item.section?.trim() || "General";
+            const basePrice = item.ticketPrice ?? item.totalPrice ?? 0;
+            const exactFee =
+              item.fee !== undefined
+                ? item.fee
+                : item.totalPrice !== undefined && item.ticketPrice !== undefined
+                ? Math.max(0, item.totalPrice - item.ticketPrice)
+                : undefined;
+
+            const fees = calculateFeeBreakdown(broker, basePrice, {
+              quantity: item.quantity ?? 2,
+              exactServiceFee: exactFee,
+              exactOrderFee: 0,
+              isEstimated: exactFee === undefined,
+            });
+
+            const rawLink = data.sourceUrl ?? src.url;
+            const affiliateUrl = buildAffiliateUrl(
+              broker,
+              rawLink,
+              `tdev_${catalogEv!.id}_${idx}`
+            );
+
+            return {
+              id: `tdev-${broker}-${item.listingId ?? idx}`,
+              broker,
+              section: /^\d/.test(section) ? `Section ${section}` : section,
+              normalizedSection: normalizeSection(section),
+              row: item.row?.trim() || "Varies",
+              tier: inferTier(section),
+              quantityAvailable: item.quantity ? [item.quantity] : [1, 2, 4],
+              deliveryType:
+                broker === "ticketmaster"
+                  ? "Mobile Entry"
+                  : broker === "tickpick"
+                  ? "Instant Download"
+                  : "Mobile Transfer",
+              isVerifiedPrimary: item.inventoryType === "primary",
+              dealScore: parseDealScore(item.dealScore),
+              notes: item.listingNotes || undefined,
+              fees,
+              rawUrl: rawLink,
+              affiliateUrl,
+            };
+          });
+
+          const basePrices = listings.map((l) => l.fees.basePrice);
+          const cat = inferCategory(catalogEv!.name, [src.url]);
+
+          return {
+            sourceId: data.eventId ?? src.eventId,
+            broker,
+            title: catalogEv!.name,
+            performers:
+              catalogEv!.performers
+                ?.map((p) => p.name)
+                .filter((n): n is string => Boolean(n)) ?? [catalogEv!.name],
+            category: cat,
+            subcategory: cat === "sports" ? "Live Sports" : "Live Event",
+            dateTimeIso: data.eventDateUtc ?? catalogEv!.eventDateUtc,
+            venueName: data.venueName ?? catalogEv!.venue?.name ?? "Venue TBA",
+            city: data.venueCity ?? catalogEv!.venue?.city ?? "Unknown",
+            state: data.venueState ?? catalogEv!.venue?.state ?? "",
+            imageUrl: CATEGORY_IMAGES[cat],
+            eventUrl: data.sourceUrl ?? src.url,
+            minBasePrice: Math.min(...basePrices),
+            maxBasePrice: Math.max(...basePrices),
+            listingCount: rawListings.length,
+            listings,
+            venueMap:
+              data.sectionLevelUrl || data.seatLevelUrl
+                ? {
+                    sectionLevelUrl: data.sectionLevelUrl || undefined,
+                    seatLevelUrl: data.seatLevelUrl || undefined,
+                    venueLayoutLevel: data.venueLayout?.level || undefined,
+                    sourceBroker: broker,
+                  }
+                : undefined,
+            isDemoData: false,
+          };
+        } catch (err) {
+          console.warn(`Tickets.dev capture error for ${broker}:`, err);
+          return null;
+        }
+      }
+    )
+  );
+
+  return {
+    events: captures.filter((e): e is RawBrokerEvent => e !== null),
+    quotaExceeded,
+  };
+}

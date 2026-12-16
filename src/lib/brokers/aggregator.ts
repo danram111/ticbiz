@@ -1,0 +1,339 @@
+import { isAffiliateConfigured } from "./affiliate";
+import { getDemoRawEvents } from "./demo";
+import { BROKERS } from "./fees";
+import { mergeAndMatchEvents } from "./matcher";
+import { fetchSeatGeekEvents, isSeatGeekConfigured } from "./seatgeek";
+import {
+  fetchTicketmasterEvents,
+  isTicketmasterConfigured,
+} from "./ticketmaster";
+import {
+  captureTicketsDevEventById,
+  isTicketsDevConfigured,
+  searchTicketsDevCatalog,
+} from "./ticketsdev";
+import {
+  AggregatedEvent,
+  BrokerId,
+  ProviderStatus,
+  RawBrokerEvent,
+  SearchQueryParams,
+} from "./types";
+
+interface CacheEntry {
+  expiresAt: number;
+  events: AggregatedEvent[];
+  sourceMode: "live" | "demo";
+}
+
+const CACHE_TTL_MS = 120_000; // 2 minutes for catalog searches
+const CAPTURE_CACHE_TTL_MS = 600_000; // 10 minutes for live seat-level captures
+
+const globalCaches = globalThis as unknown as {
+  __ticbizEventCache?: Map<string, CacheEntry>;
+  __ticbizDetailCaptureCache?: Map<
+    string,
+    { expiresAt: number; event: AggregatedEvent }
+  >;
+};
+
+const eventCache =
+  globalCaches.__ticbizEventCache ??
+  (globalCaches.__ticbizEventCache = new Map<string, CacheEntry>());
+const detailCaptureCache =
+  globalCaches.__ticbizDetailCaptureCache ??
+  (globalCaches.__ticbizDetailCaptureCache = new Map<
+    string,
+    { expiresAt: number; event: AggregatedEvent }
+  >());
+
+export function getProviderStatuses(): ProviderStatus[] {
+  const tdevLive = isTicketsDevConfigured();
+  const tmLive = isTicketmasterConfigured() || tdevLive;
+  const sgLive = isSeatGeekConfigured() || tdevLive;
+
+  return [
+    {
+      broker: "ticketmaster",
+      name: BROKERS.ticketmaster.name,
+      mode: tmLive ? "live" : "demo",
+      configured: tmLive,
+      envKeyHint: tdevLive
+        ? "Powered by TICKETS_DEV_API_KEY (Live seat-level)"
+        : "TICKETMASTER_API_KEY (or TICKETS_DEV_API_KEY)",
+      affiliateConfigured: isAffiliateConfigured("ticketmaster"),
+    },
+    {
+      broker: "seatgeek",
+      name: BROKERS.seatgeek.name,
+      mode: sgLive ? "live" : "demo",
+      configured: sgLive,
+      envKeyHint: tdevLive
+        ? "Powered by TICKETS_DEV_API_KEY (Live seat-level)"
+        : "SEATGEEK_CLIENT_ID (or TICKETS_DEV_API_KEY)",
+      affiliateConfigured: isAffiliateConfigured("seatgeek"),
+    },
+    {
+      broker: "stubhub",
+      name: BROKERS.stubhub.name,
+      mode: tdevLive ? "live" : "demo",
+      configured: tdevLive,
+      envKeyHint: tdevLive
+        ? "Powered by TICKETS_DEV_API_KEY (Live seat-level)"
+        : "TICKETS_DEV_API_KEY (or StubHub Partner API)",
+      affiliateConfigured: isAffiliateConfigured("stubhub"),
+    },
+    {
+      broker: "vividseats",
+      name: BROKERS.vividseats.name,
+      mode: tdevLive ? "live" : "demo",
+      configured: tdevLive,
+      envKeyHint: tdevLive
+        ? "Powered by TICKETS_DEV_API_KEY (Live seat-level)"
+        : "TICKETS_DEV_API_KEY (or Vivid Seats Partner API)",
+      affiliateConfigured: isAffiliateConfigured("vividseats"),
+    },
+    {
+      broker: "tickpick",
+      name: BROKERS.tickpick.name,
+      mode: tdevLive ? "live" : "demo",
+      configured: tdevLive,
+      envKeyHint: tdevLive
+        ? "Powered by TICKETS_DEV_API_KEY (Live seat-level)"
+        : "TICKETS_DEV_API_KEY (or TickPick Partner API)",
+      affiliateConfigured: isAffiliateConfigured("tickpick"),
+    },
+  ];
+}
+
+export function hasAnyLiveProvider(): boolean {
+  return (
+    isTicketsDevConfigured() ||
+    isTicketmasterConfigured() ||
+    isSeatGeekConfigured()
+  );
+}
+
+function filterAndSortEvents(
+  events: AggregatedEvent[],
+  params: SearchQueryParams
+): AggregatedEvent[] {
+  let filtered = [...events];
+
+  if (params.q?.trim()) {
+    const query = params.q.trim().toLowerCase();
+    filtered = filtered.filter(
+      (ev) =>
+        ev.title.toLowerCase().includes(query) ||
+        ev.venueName.toLowerCase().includes(query) ||
+        ev.city.toLowerCase().includes(query) ||
+        ev.state.toLowerCase().includes(query) ||
+        ev.subcategory?.toLowerCase().includes(query) ||
+        ev.performers.some((p) => p.toLowerCase().includes(query))
+    );
+  }
+
+  if (params.category && params.category !== "all") {
+    filtered = filtered.filter((ev) => ev.category === params.category);
+  }
+
+  if (params.city && params.city !== "all") {
+    const cityLower = params.city.trim().toLowerCase();
+    filtered = filtered.filter(
+      (ev) => ev.city.toLowerCase() === cityLower
+    );
+  }
+
+  if (params.broker && params.broker !== "all") {
+    filtered = filtered.filter((ev) =>
+      ev.brokerSummaries.some((b) => b.broker === (params.broker as BrokerId))
+    );
+  }
+
+  switch (params.sort) {
+    case "lowest_price":
+      filtered.sort((a, b) => a.lowestAllInPrice - b.lowestAllInPrice);
+      break;
+    case "biggest_savings":
+      filtered.sort((a, b) => b.maxSavings - a.maxSavings);
+      break;
+    case "popular":
+      filtered.sort((a, b) => b.totalListings - a.totalListings);
+      break;
+    case "soonest":
+    default:
+      filtered.sort(
+        (a, b) =>
+          new Date(a.dateTimeIso).getTime() - new Date(b.dateTimeIso).getTime()
+      );
+      break;
+  }
+
+  return filtered;
+}
+
+export async function searchAggregatedEvents(
+  params: SearchQueryParams = {}
+): Promise<{
+  events: AggregatedEvent[];
+  sourceMode: "live" | "demo";
+  cities: string[];
+  providers: ProviderStatus[];
+}> {
+  const providers = getProviderStatuses();
+  const requestedMode = params.mode ?? "auto";
+  const shouldUseLive =
+    requestedMode === "live" ||
+    (requestedMode === "auto" && hasAnyLiveProvider());
+
+  const cacheKey = shouldUseLive
+    ? `live:${params.q ?? ""}:${params.city ?? ""}:${params.category ?? "all"}`
+    : "demo:all";
+
+  const cached = eventCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    const cities = Array.from(new Set(cached.events.map((e) => e.city))).sort();
+    return {
+      events: filterAndSortEvents(cached.events, params),
+      sourceMode: cached.sourceMode,
+      cities,
+      providers,
+    };
+  }
+
+  let rawEvents: RawBrokerEvent[] = [];
+  let sourceMode: "live" | "demo" = "demo";
+  let merged: AggregatedEvent[] = [];
+
+  if (shouldUseLive && hasAnyLiveProvider()) {
+    if (isTicketsDevConfigured()) {
+      // Free catalog search (0 capture credits); live seat capture runs on-demand when opening an event
+      const catalogEvents = await searchTicketsDevCatalog({
+        keyword: params.q,
+        city: params.city !== "all" ? params.city : undefined,
+        category: params.category,
+      });
+      if (catalogEvents.length > 0) {
+        merged = catalogEvents;
+        sourceMode = "live";
+      }
+    }
+
+    if (merged.length === 0) {
+      const [tmEvents, sgEvents] = await Promise.all([
+        fetchTicketmasterEvents({
+          keyword: params.q,
+          city: params.city !== "all" ? params.city : undefined,
+          category: params.category,
+        }),
+        fetchSeatGeekEvents({
+          keyword: params.q,
+          city: params.city !== "all" ? params.city : undefined,
+          category: params.category,
+        }),
+      ]);
+      rawEvents = [...tmEvents, ...sgEvents];
+      if (rawEvents.length > 0) {
+        merged = mergeAndMatchEvents(rawEvents);
+        sourceMode = "live";
+      }
+    }
+  }
+
+  // Graceful fallback to rich multi-broker demo data if no live keys or empty response
+  if (merged.length === 0) {
+    rawEvents = getDemoRawEvents();
+    merged = mergeAndMatchEvents(rawEvents);
+    sourceMode = "demo";
+  }
+
+  eventCache.set(cacheKey, {
+    expiresAt: Date.now() + CACHE_TTL_MS,
+    events: merged,
+    sourceMode,
+  });
+
+  const cities = Array.from(new Set(merged.map((e) => e.city))).sort();
+
+  return {
+    events: filterAndSortEvents(merged, params),
+    sourceMode,
+    cities,
+    providers,
+  };
+}
+
+export async function getAggregatedEventById(
+  id: string,
+  mode: "auto" | "live" | "demo" = "auto"
+): Promise<{
+  event: AggregatedEvent | null;
+  sourceMode: "live" | "demo";
+  providers: ProviderStatus[];
+}> {
+  const providers = getProviderStatuses();
+
+  // 1. Check 10-minute live capture cache first
+  const cachedDetail = detailCaptureCache.get(id);
+  if (cachedDetail && cachedDetail.expiresAt > Date.now()) {
+    return {
+      event: cachedDetail.event,
+      sourceMode: cachedDetail.event.isDemoData ? "demo" : "live",
+      providers,
+    };
+  }
+
+  // 2. If Tickets.dev is configured and this is a live event ID, run on-demand multi-broker live capture
+  let captureNotice: string | undefined;
+  if (mode !== "demo" && isTicketsDevConfigured()) {
+    const captureResult = await captureTicketsDevEventById(id);
+    if (captureResult.quotaExceeded) {
+      captureNotice =
+        "Tickets.dev live capture credits are exhausted (HTTP 402). Direct broker links are still live below — top up credits on tickets.dev to resume real-time seat prices & venue maps.";
+    }
+    if (captureResult.events.length > 0) {
+      const merged = mergeAndMatchEvents(captureResult.events);
+      if (merged[0]) {
+        const enriched: AggregatedEvent = {
+          ...merged[0],
+          id,
+          slug: id,
+          captureNotice,
+        };
+        detailCaptureCache.set(id, {
+          expiresAt: Date.now() + CAPTURE_CACHE_TTL_MS,
+          event: enriched,
+        });
+        return {
+          event: enriched,
+          sourceMode: "live",
+          providers,
+        };
+      }
+    }
+  }
+
+  // 3. Check warm catalog cache (Ticketmaster / SeatGeek / Demo)
+  for (const entry of eventCache.values()) {
+    if (entry.expiresAt > Date.now()) {
+      const found = entry.events.find((e) => e.id === id || e.slug === id);
+      if (found) {
+        return {
+          event: captureNotice ? { ...found, captureNotice } : found,
+          sourceMode: entry.sourceMode,
+          providers,
+        };
+      }
+    }
+  }
+
+  const result = await searchAggregatedEvents({ mode });
+  const match =
+    result.events.find((e) => e.id === id || e.slug === id) ?? null;
+
+  return {
+    event: match,
+    sourceMode: result.sourceMode,
+    providers: result.providers,
+  };
+}

@@ -108,7 +108,7 @@ export function EventExplorer({
       } finally {
         setLoading(false);
       }
-    }, 220);
+    }, 450);
 
     return () => {
       clearTimeout(timer);

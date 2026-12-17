@@ -115,6 +115,44 @@ export function hasAnyLiveProvider(): boolean {
   );
 }
 
+const QUERY_STOP_WORDS = new Set([
+  "vs",
+  "v",
+  "at",
+  "in",
+  "on",
+  "the",
+  "and",
+  "for",
+  "ticket",
+  "tickets",
+  "game",
+  "concert",
+  "live",
+  "show",
+]);
+
+function tokenizeSearchQuery(input: string): string[] {
+  return input
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !QUERY_STOP_WORDS.has(t));
+}
+
+function eventSearchHaystack(ev: AggregatedEvent): string {
+  return [
+    ev.title,
+    ev.venueName,
+    ev.city,
+    ev.state,
+    ev.subcategory ?? "",
+    ...ev.performers,
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
 function filterAndSortEvents(
   events: AggregatedEvent[],
   params: SearchQueryParams
@@ -122,16 +160,26 @@ function filterAndSortEvents(
   let filtered = [...events];
 
   if (params.q?.trim()) {
-    const query = params.q.trim().toLowerCase();
-    filtered = filtered.filter(
-      (ev) =>
-        ev.title.toLowerCase().includes(query) ||
-        ev.venueName.toLowerCase().includes(query) ||
-        ev.city.toLowerCase().includes(query) ||
-        ev.state.toLowerCase().includes(query) ||
-        ev.subcategory?.toLowerCase().includes(query) ||
-        ev.performers.some((p) => p.toLowerCase().includes(query))
-    );
+    const tokens = tokenizeSearchQuery(params.q);
+    if (tokens.length > 0) {
+      const scored = filtered.map((ev) => {
+        const hay = eventSearchHaystack(ev);
+        const matches = tokens.filter((t) => hay.includes(t)).length;
+        return { ev, matches };
+      });
+
+      const exactAll = scored.filter((s) => s.matches === tokens.length);
+      if (exactAll.length > 0) {
+        filtered = exactAll.map((s) => s.ev);
+      } else {
+        // Fallback: show best partial matches (e.g., if a specific matchup isn't scheduled,
+        // still show upcoming games for the searched teams sorted by match score)
+        filtered = scored
+          .filter((s) => s.matches > 0)
+          .sort((a, b) => b.matches - a.matches)
+          .map((s) => s.ev);
+      }
+    }
   }
 
   if (params.category && params.category !== "all") {

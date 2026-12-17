@@ -179,6 +179,34 @@ export function isTicketsDevConfigured(): boolean {
   return Boolean(process.env.TICKETS_DEV_API_KEY?.trim());
 }
 
+function buildCatalogQueries(keyword?: string, city?: string): string[] {
+  const raw = keyword?.trim();
+  if (!raw) {
+    return getVenueQueriesForCity(city);
+  }
+
+  // Handle matchup queries like "Pelicans vs New York Knicks", "Lakers at Celtics", "Knicks @ Heat"
+  const matchupParts = raw
+    .split(/\s+(?:vs\.?|v\.?|at|@)\s+/i)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 2);
+
+  if (matchupParts.length >= 2) {
+    // Query each side individually (and last word of multi-word team names like "New York Knicks" -> "Knicks")
+    const teamQueries = new Set<string>();
+    for (const part of matchupParts.slice(0, 2)) {
+      teamQueries.add(part);
+      const words = part.split(/\s+/).filter((w) => w.length >= 3);
+      if (words.length >= 2) {
+        teamQueries.add(words[words.length - 1]);
+      }
+    }
+    return Array.from(teamQueries).slice(0, 3);
+  }
+
+  return [raw];
+}
+
 /**
  * Searches Tickets.dev /v1/events catalog (FREE — 0 capture credits used).
  * When no keyword is provided, recommends real flagship sports & concerts
@@ -193,40 +221,56 @@ export async function searchTicketsDevCatalog(params: {
   const apiKey = process.env.TICKETS_DEV_API_KEY?.trim();
   if (!apiKey) return [];
 
-  const hasKeyword = Boolean(params.keyword?.trim());
-  const queries: string[] = hasKeyword
-    ? [params.keyword!.trim()]
-    : getVenueQueriesForCity(params.city);
+  const queries = buildCatalogQueries(params.keyword, params.city);
+  const pageSize = params.keyword?.trim() ? "50" : "24";
 
   const ADDON_PATTERN =
     /\b(parking|arena tour|stadium tour|ballpark tour|center tours?|tour experience|shared reality|cosm\b|watch party|bar crawl|vip package|vip upgrade|hospitality|tailgate|fast lane|lounge pass|club access|merch package|meet\s*&?\s*greet)\b/i;
 
+  async function fetchQuery(q: string): Promise<TicketsDevCatalogEvent[]> {
+    const url = new URL("https://api.tickets.dev/v1/events");
+    url.searchParams.set("query", q);
+    url.searchParams.set("pageSize", pageSize);
+
+    const res = await fetch(url.toString(), {
+      headers: { "x-api-key": apiKey! },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) {
+      logEvent("error", "ticketsdev:search", "Catalog search failed", {
+        query: q,
+        status: res.status,
+      });
+      return [];
+    }
+
+    const data = (await res.json()) as TicketsDevCatalogResponse;
+    return data.events ?? [];
+  }
+
   try {
-    const rawBatches = await Promise.all(
-      queries.map(async (q) => {
-        const url = new URL("https://api.tickets.dev/v1/events");
-        url.searchParams.set("query", q);
-        url.searchParams.set("pageSize", "24");
+    let rawBatches = await Promise.all(queries.map((q) => fetchQuery(q)));
+    let rawEvents = rawBatches.flat();
 
-        const res = await fetch(url.toString(), {
-          headers: { "x-api-key": apiKey },
-          signal: AbortSignal.timeout(8000),
-        });
+    // If a multi-word search (e.g. "Knicks Pelicans" or "Lakers MSG") returned 0 hits,
+    // retry with individual significant words so order/punctuation never breaks search.
+    if (rawEvents.length === 0 && params.keyword?.trim()) {
+      const words = params.keyword
+        .trim()
+        .split(/\s+/)
+        .filter(
+          (w) =>
+            w.length >= 3 &&
+            !/^(vs\.?|at|the|and|for|tickets?|game|concert|live|new|los|san)$/i.test(w)
+        );
+      if (words.length >= 2) {
+        const retryQueries = words.slice(0, 2);
+        rawBatches = await Promise.all(retryQueries.map((q) => fetchQuery(q)));
+        rawEvents = rawBatches.flat();
+      }
+    }
 
-        if (!res.ok) {
-          logEvent("error", "ticketsdev:search", "Catalog search failed", {
-            query: q,
-            status: res.status,
-          });
-          return [];
-        }
-
-        const data = (await res.json()) as TicketsDevCatalogResponse;
-        return data.events ?? [];
-      })
-    );
-
-    const rawEvents = rawBatches.flat();
     logEvent("info", "ticketsdev:search", "Catalog search completed", {
       queries,
       city: params.city ?? "default",

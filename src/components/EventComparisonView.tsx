@@ -341,6 +341,7 @@ export function EventComparisonView({
         venueName={event.venueName}
         venueMap={event.venueMap}
         sectionGetIns={event.sectionGetIns}
+        listings={event.listings}
         quantity={quantity}
         selectedSection={selectedSection}
         onSelectSection={setSelectedSection}

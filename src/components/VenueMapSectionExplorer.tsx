@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BROKERS, formatCurrency } from "@/lib/brokers/fees";
 import {
+  BrokerListing,
   SeatTier,
   SectionGetInPrice,
   VenueMapData,
@@ -13,6 +14,7 @@ interface VenueMapSectionExplorerProps {
   venueName: string;
   venueMap?: VenueMapData;
   sectionGetIns: SectionGetInPrice[];
+  listings: BrokerListing[];
   quantity: number;
   selectedSection: string | null;
   onSelectSection: (normalizedSection: string | null) => void;
@@ -87,6 +89,7 @@ export function VenueMapSectionExplorer({
   venueName,
   venueMap,
   sectionGetIns,
+  listings,
   quantity,
   selectedSection,
   onSelectSection,
@@ -389,6 +392,9 @@ export function VenueMapSectionExplorer({
 
   const filteredSections = useMemo(() => {
     return sectionGetIns.filter((sec) => {
+      if (selectedSection && sec.normalizedSection !== selectedSection) {
+        return false;
+      }
       if (tierFilter !== "all" && sec.tier !== tierFilter) return false;
       if (sectionSearch.trim()) {
         const q = sectionSearch.trim().toLowerCase();
@@ -399,7 +405,18 @@ export function VenueMapSectionExplorer({
       }
       return true;
     });
-  }, [sectionGetIns, tierFilter, sectionSearch]);
+  }, [sectionGetIns, selectedSection, tierFilter, sectionSearch]);
+
+  const selectedSectionListings = useMemo(() => {
+    if (!selectedSection) return [];
+    return listings
+      .filter((l) => l.normalizedSection === selectedSection)
+      .sort((a, b) => a.fees.allInPrice - b.fees.allInPrice);
+  }, [listings, selectedSection]);
+
+  const selectedSectionSummary = selectedSection
+    ? sectionLookup.get(selectedSection) ?? null
+    : null;
 
   return (
     <section className="mt-8">
@@ -791,149 +808,259 @@ export function VenueMapSectionExplorer({
           </div>
         </div>
 
-        {/* Right: Get-In Price by Section Directory (Synced with Map!) */}
+        {/* Side Panel: Filtered Tickets for Selected Section OR All Sections */}
         <div className="lg:col-span-5 flex flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/70">
-          <div className="border-b border-zinc-800 bg-zinc-950/70 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">
-                Get-In Price by Section ({filteredSections.length})
-              </h3>
-              {selectedSection && (
-                <button
-                  type="button"
-                  onClick={() => onSelectSection(null)}
-                  className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 cursor-pointer"
-                >
-                  Clear selection
-                </button>
-              )}
-            </div>
-
-            <input
-              type="text"
-              value={sectionSearch}
-              onChange={(e) => setSectionSearch(e.target.value)}
-              placeholder="Search section (e.g. 111, 330, Floor)..."
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-emerald-500"
-            />
-
-            <div className="flex flex-wrap gap-1.5">
-              {(["all", "upper", "club", "lower", "floor"] as const).map(
-                (t) => (
+          {selectedSection ? (
+            <>
+              <div className="border-b border-zinc-800 bg-zinc-950/80 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
                   <button
-                    key={t}
                     type="button"
-                    onClick={() => setTierFilter(t)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                      tierFilter === t
-                        ? "bg-emerald-500 text-zinc-950"
-                        : "border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white"
-                    }`}
+                    onClick={() => onSelectSection(null)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-semibold text-zinc-200 hover:border-emerald-500/40 hover:text-emerald-300 transition cursor-pointer"
                   >
-                    {TIER_LABELS[t]}
-                    {t !== "all" && tierLowest[t]
-                      ? ` (${formatCurrency(tierLowest[t]!)})`
-                      : ""}
+                    ← All Sections
                   </button>
-                )
-              )}
-            </div>
-          </div>
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300">
+                    {selectedSectionListings.length}{" "}
+                    {selectedSectionListings.length === 1
+                      ? "listing"
+                      : "listings"}
+                  </span>
+                </div>
 
-          <div className="max-h-[410px] overflow-y-auto divide-y divide-zinc-800/70">
-            {sectionGetIns.length === 0 ? (
-              <div className="p-8 text-center text-xs text-zinc-400 space-y-2">
-                <p className="font-semibold text-zinc-200">
-                  Live section-level prices are currently unavailable
-                </p>
-                <p>
-                  Top up your <code className="text-emerald-300">tickets.dev</code>{" "}
-                  capture credits (or switch to Demo Feed) to populate live
-                  get-in prices for every section.
-                </p>
-              </div>
-            ) : filteredSections.length === 0 ? (
-              <div className="p-8 text-center text-xs text-zinc-400">
-                No sections match that filter.
-              </div>
-            ) : (
-              filteredSections.map((sec) => {
-                const isSelected = selectedSection === sec.normalizedSection;
-                const isHovered = hoveredSectionKey === sec.normalizedSection;
-                const colors = getPriceHeatColors(
-                  sec.lowestAllInPrice,
-                  minPrice,
-                  maxPrice
-                );
-
-                return (
-                  <div
-                    key={sec.normalizedSection}
-                    onMouseEnter={() => setHoveredSectionKey(sec.normalizedSection)}
-                    onMouseLeave={() => setHoveredSectionKey(null)}
-                    onClick={() =>
-                      onSelectSection(
-                        isSelected ? null : sec.normalizedSection
-                      )
-                    }
-                    className={`flex items-center justify-between gap-3 px-3.5 py-2.5 transition cursor-pointer ${
-                      isSelected
-                        ? "bg-emerald-500/15 border-l-2 border-l-emerald-400"
-                        : isHovered
-                        ? "bg-zinc-800/60"
-                        : "hover:bg-zinc-800/40"
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-bold text-white">
-                          {sec.displaySection}
-                        </span>
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
-                          {TIER_LABELS[sec.tier]}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                        <BrokerBadge broker={sec.cheapestBroker} compact />
-                        <span>
-                          {sec.brokerCount}{" "}
-                          {sec.brokerCount === 1 ? "broker" : "brokers"}
-                        </span>
-                        {sec.savingsVsHighest > 0 && (
-                          <span className="font-semibold text-emerald-400">
-                            Save {formatCurrency(sec.savingsVsHighest)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 shrink-0">
-                      <div className="text-right">
-                        <span
-                          className={`inline-block rounded-lg border px-2 py-0.5 text-sm font-extrabold tabular-nums ${colors.badgeClass}`}
-                        >
-                          {formatCurrency(sec.lowestAllInPrice)}
-                        </span>
-                        <p className="mt-0.5 text-[10px] text-zinc-500 tabular-nums">
-                          {formatCurrency(sec.lowestAllInPrice * quantity)} ×
-                          {quantity}
-                        </p>
-                      </div>
-                      <a
-                        href={sec.cheapestAffiliateUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="rounded-lg bg-zinc-800 px-2.5 py-1.5 text-[11px] font-bold text-zinc-100 hover:bg-emerald-500 hover:text-zinc-950 transition"
-                      >
-                        Buy ↗
-                      </a>
-                    </div>
+                <div className="flex items-baseline justify-between gap-2 pt-1">
+                  <div>
+                    <h3 className="text-base font-extrabold text-white">
+                      {selectedSectionSummary?.displaySection ?? selectedSection}
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Sorted by lowest all-in price across all brokers
+                    </p>
                   </div>
-                );
-              })
-            )}
-          </div>
+                  {selectedSectionSummary && (
+                    <div className="text-right">
+                      <span className="text-lg font-black text-emerald-400 tabular-nums">
+                        {formatCurrency(selectedSectionSummary.lowestAllInPrice)}
+                      </span>
+                      <p className="text-[10px] text-zinc-500">lowest / ea</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="max-h-[420px] overflow-y-auto divide-y divide-zinc-800/70">
+                {selectedSectionListings.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-zinc-400">
+                    No listings currently available in this section.
+                  </div>
+                ) : (
+                  selectedSectionListings.map((listing, idx) => {
+                    const totalFee =
+                      Math.round(
+                        (listing.fees.serviceFee +
+                          listing.fees.orderFeePerTicket) *
+                          100
+                      ) / 100;
+
+                    return (
+                      <div
+                        key={listing.id}
+                        className={`flex items-center justify-between gap-3 px-3.5 py-3 transition hover:bg-zinc-800/40 ${
+                          idx === 0 ? "bg-emerald-500/5" : ""
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-white">
+                              Row {listing.row}
+                            </span>
+                            <BrokerBadge broker={listing.broker} compact />
+                            {idx === 0 && (
+                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                                BEST
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11px] text-zinc-400 tabular-nums">
+                            {formatCurrency(listing.fees.basePrice)} base +{" "}
+                            <span
+                              className={
+                                totalFee === 0
+                                  ? "text-emerald-400 font-semibold"
+                                  : "text-amber-300"
+                              }
+                            >
+                              {totalFee === 0
+                                ? "$0 fee"
+                                : `${formatCurrency(totalFee)} fee`}
+                            </span>{" "}
+                            • {listing.deliveryType}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <div className="text-right">
+                            <p className="text-base font-extrabold text-white tabular-nums">
+                              {formatCurrency(listing.fees.allInPrice)}
+                            </p>
+                            <p className="text-[10px] text-zinc-400 tabular-nums">
+                              {formatCurrency(
+                                listing.fees.allInPrice * quantity
+                              )}{" "}
+                              ×{quantity}
+                            </p>
+                          </div>
+                          <a
+                            href={listing.affiliateUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                              idx === 0
+                                ? "bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                                : "bg-zinc-800 text-zinc-100 hover:bg-emerald-500 hover:text-zinc-950"
+                            }`}
+                          >
+                            Buy ↗
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="border-b border-zinc-800 bg-zinc-950/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-white">
+                    Get-In Price by Section ({filteredSections.length})
+                  </h3>
+                </div>
+
+                <input
+                  type="text"
+                  value={sectionSearch}
+                  onChange={(e) => setSectionSearch(e.target.value)}
+                  placeholder="Search section (e.g. 111, 330, Floor)..."
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-emerald-500"
+                />
+
+                <div className="flex flex-wrap gap-1.5">
+                  {(["all", "upper", "club", "lower", "floor"] as const).map(
+                    (t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setTierFilter(t)}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                          tierFilter === t
+                            ? "bg-emerald-500 text-zinc-950"
+                            : "border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        {TIER_LABELS[t]}
+                        {t !== "all" && tierLowest[t]
+                          ? ` (${formatCurrency(tierLowest[t]!)})`
+                          : ""}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              <div className="max-h-[410px] overflow-y-auto divide-y divide-zinc-800/70">
+                {sectionGetIns.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-zinc-400 space-y-2">
+                    <p className="font-semibold text-zinc-200">
+                      Live section-level prices are currently unavailable
+                    </p>
+                    <p>
+                      Top up your{" "}
+                      <code className="text-emerald-300">tickets.dev</code>{" "}
+                      capture credits (or switch to Demo Feed) to populate live
+                      get-in prices for every section.
+                    </p>
+                  </div>
+                ) : filteredSections.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-zinc-400">
+                    No sections match that filter.
+                  </div>
+                ) : (
+                  filteredSections.map((sec) => {
+                    const isHovered =
+                      hoveredSectionKey === sec.normalizedSection;
+                    const colors = getPriceHeatColors(
+                      sec.lowestAllInPrice,
+                      minPrice,
+                      maxPrice
+                    );
+
+                    return (
+                      <div
+                        key={sec.normalizedSection}
+                        onMouseEnter={() =>
+                          setHoveredSectionKey(sec.normalizedSection)
+                        }
+                        onMouseLeave={() => setHoveredSectionKey(null)}
+                        onClick={() => onSelectSection(sec.normalizedSection)}
+                        className={`flex items-center justify-between gap-3 px-3.5 py-2.5 transition cursor-pointer ${
+                          isHovered ? "bg-zinc-800/60" : "hover:bg-zinc-800/40"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-bold text-white">
+                              {sec.displaySection}
+                            </span>
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+                              {TIER_LABELS[sec.tier]}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                            <BrokerBadge broker={sec.cheapestBroker} compact />
+                            <span>
+                              {sec.brokerCount}{" "}
+                              {sec.brokerCount === 1 ? "broker" : "brokers"}
+                            </span>
+                            {sec.savingsVsHighest > 0 && (
+                              <span className="font-semibold text-emerald-400">
+                                Save {formatCurrency(sec.savingsVsHighest)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <div className="text-right">
+                            <span
+                              className={`inline-block rounded-lg border px-2 py-0.5 text-sm font-extrabold tabular-nums ${colors.badgeClass}`}
+                            >
+                              {formatCurrency(sec.lowestAllInPrice)}
+                            </span>
+                            <p className="mt-0.5 text-[10px] text-zinc-500 tabular-nums">
+                              {formatCurrency(sec.lowestAllInPrice * quantity)}{" "}
+                              ×{quantity}
+                            </p>
+                          </div>
+                          <a
+                            href={sec.cheapestAffiliateUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="rounded-lg bg-zinc-800 px-2.5 py-1.5 text-[11px] font-bold text-zinc-100 hover:bg-emerald-500 hover:text-zinc-950 transition"
+                          >
+                            Buy ↗
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </section>

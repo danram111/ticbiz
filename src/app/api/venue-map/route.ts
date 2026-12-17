@@ -31,6 +31,11 @@ export async function GET(request: NextRequest) {
 
     let svgText = await upstream.text();
 
+    // Strip any script tags or inline event handlers for safe inline DOM rendering
+    svgText = svgText
+      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+
     // SeatGeek / tickets.dev SVGs often omit width & height on the root <svg>,
     // which causes <img class="w-auto"> to collapse to 0x0 in Chrome/Edge/Safari.
     // Inject explicit width/height from viewBox when missing.
